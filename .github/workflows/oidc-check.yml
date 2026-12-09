@@ -11,7 +11,7 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Assume dedicated pipeline role
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::650387442642:role/PortfolioCloudGitHubDeployRole
           aws-region: us-east-1
