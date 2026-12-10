@@ -1,9 +1,11 @@
-name: deploy
+name: build and deploy
 
+# Al integrar en main: valida el commit, empaqueta con SAM sin credenciales, despliega ese paquete y
+# recién entonces crea el tag y la GitHub Release. La ejecución manual desde main reintenta, genera un
+# changeset para revisar (plan_only) o ejecuta uno ya revisado; esas dos variantes no publican release.
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
     inputs:
       plan_only:
@@ -35,10 +37,42 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  validate:
+    if: github.repository == 'matigaleanodev/portfolio-cloud' && github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      AWS_REGION: us-east-1
+      SAM_CLI_TELEMETRY: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci --include=optional --no-audit --no-fund
+      - uses: aws-actions/setup-sam@f84ec7d548307efafe33230528756de3c5841a17 # v2
+      - run: npm run sam:build
+      - name: Empaquetar el build
+        run: tar -czf sam-build.tar.gz .aws-sam/build
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: sam-${{ github.sha }}
+          path: sam-build.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 30
+
   deploy:
-    if: github.ref == 'refs/heads/main'
+    needs: package
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    runs-on: ubuntu-latest
     permissions:
       contents: read
       id-token: write
@@ -61,9 +95,13 @@ jobs:
       ARTIFACTS_PREFIX: sam
 
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
+      - name: Confirmar que sigue siendo la punta de main
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tip=$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)
+          [[ "$tip" == "$GITHUB_SHA" ]] || { echo "main avanzó a $tip: no se despliega $GITHUB_SHA." >&2; exit 1; }
       - name: Resolve deployment target
         env:
           DEFAULT_ARTIFACTS_BUCKET: ${{ secrets.PORTFOLIO_CLOUD_ARTIFACTS_BUCKET }}
@@ -100,29 +138,13 @@ jobs:
           echo "STACK_NAME=$stack_name" >> "$GITHUB_ENV"
           echo "ARTIFACTS_BUCKET=$artifacts_bucket" >> "$GITHUB_ENV"
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: aws-actions/setup-sam@f84ec7d548307efafe33230528756de3c5841a17 # v2
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          node-version: 22
-          cache: npm
-
-      - name: Install dependencies
-        run: npm ci --include=optional
-
-      - name: Setup AWS SAM
-        uses: aws-actions/setup-sam@v2
-
-      - name: Validate application
-        run: npm run ci
-
-      - name: Build SAM application
-        run: npm run sam:build
-
-      - name: Validate SAM template
-        run: npm run sam:validate
-
+          name: sam-${{ github.sha }}
+      - run: tar -xzf sam-build.tar.gz
       - name: Configure AWS credentials
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@e1253824e5c10ff9df46874f81ed3ec929e19cfd # v6.3.0
         with:
           role-to-assume: arn:aws:iam::650387442642:role/PortfolioCloudGitHubDeployRole
           aws-region: ${{ env.AWS_REGION }}
@@ -176,11 +198,12 @@ jobs:
         if: inputs.reviewed_change_set != ''
         env:
           REVIEWED_CHANGE_SET: ${{ inputs.reviewed_change_set }}
+          PLAN_ONLY: ${{ inputs.plan_only }}
         shell: bash
         run: |
           set -euo pipefail
           [[ "$REVIEWED_CHANGE_SET" =~ ^arn:aws:cloudformation:us-east-1:650387442642:changeSet/[a-zA-Z0-9-]+/[a-zA-Z0-9-]+$ ]] || exit 1
-          [[ "${{ inputs.plan_only }}" != "true" ]] || exit 1
+          [[ "$PLAN_ONLY" != "true" ]] || exit 1
           aws cloudformation describe-change-set --stack-name "$STACK_NAME" --change-set-name "$REVIEWED_CHANGE_SET" --query '{Status:Status,ExecutionStatus:ExecutionStatus,Changes:Changes}' --output json
           aws cloudformation execute-change-set --stack-name "$STACK_NAME" --change-set-name "$REVIEWED_CHANGE_SET"
           aws cloudformation wait stack-update-complete --stack-name "$STACK_NAME"
@@ -201,7 +224,16 @@ jobs:
           cat .generated/stack-outputs.json
 
       - name: Upload stack outputs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: portfolio-cloud-stack-outputs-${{ github.sha }}
           path: .generated/stack-outputs.json
+          overwrite: true
+
+  release:
+    needs: deploy
+    if: ${{ !cancelled() && needs.deploy.result == 'success' && !inputs.plan_only && !inputs.reviewed_change_set }}
+    permissions:
+      contents: write
+      pull-requests: read
+    uses: ./.github/workflows/release.yml

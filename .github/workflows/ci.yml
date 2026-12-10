@@ -1,12 +1,20 @@
-name: ci
+name: Validate
 
+# Validación sin credenciales. En main la invocan los workflows post-merge.
 on:
+  push:
+    branches: [dev]
   pull_request:
-    branches:
-      - main
+    branches: [dev, main]
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event_name == 'push' && github.run_id || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   AWS_REGION: us-east-1
@@ -14,34 +22,40 @@ env:
   SAM_CLI_TELEMETRY: '0'
 
 jobs:
-  validate:
+  verify:
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    runs-on: ubuntu-latest
-
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
           cache: npm
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Setup AWS SAM
-        uses: aws-actions/setup-sam@v2
-
+      - name: Revisión de dependencias nuevas
+        if: github.event_name == 'pull_request' && github.base_ref == 'dev'
+        uses: actions/dependency-review-action@bbc44d14a204704ccc493733616cd1e93a0321ec # v5.0.1
+        with:
+          show-openssf-scorecard: false
+      - name: Versión del release
+        if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+        env:
+          HEAD_REF: ${{ github.head_ref }}
+        run: node scripts/release.mjs check "$HEAD_REF"
+      - name: Pruebas de la automatización
+        run: |
+          node --test scripts/release.test.mjs
+          python3 .github/scripts/check-branch-policy.py --self-test
+      - name: Instalación reproducible
+        run: npm ci --no-audit --no-fund
+      - uses: aws-actions/setup-sam@f84ec7d548307efafe33230528756de3c5841a17 # v2
       - name: Lint
         run: npm run lint
-
-      - name: Test
+      - name: Tests
         run: npm run test:run
-
-      - name: Build TypeScript
+      - name: Build
         run: npm run build
-
-      - name: Validate SAM template
+      - name: Plantilla SAM
         run: npm run sam:validate

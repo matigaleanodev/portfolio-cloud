@@ -1,10 +1,14 @@
-name: Auto sync main to dev
+name: Sync main to dev
 
+# Reconcilia dev con main después de una release, mediante un PR desde fix/sync-main-<sha>.
+# Usa DEV_SYNC_PAT (contenido y pull requests de este repositorio): los PR creados con el token
+# del workflow no disparan los checks obligatorios.
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
+
+permissions: {}
 
 concurrency:
   group: sync-dev-from-main-${{ github.repository }}
@@ -12,58 +16,62 @@ concurrency:
 
 jobs:
   sync-dev:
-    runs-on: ubuntu-latest
-
-    permissions:
-      contents: write
-
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - name: Configure git
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-
-      - name: Sync main into dev with force fallback
+      - name: Abrir el pull request de sincronización
         env:
-          DEV_SYNC_PAT: ${{ secrets.DEV_SYNC_PAT }}
+          GH_TOKEN: ${{ secrets.DEV_SYNC_PAT }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          if [ -z "$DEV_SYNC_PAT" ]; then
-            echo "Falta configurar el secret DEV_SYNC_PAT"
+          set -euo pipefail
+          branch="fix/sync-main-${GITHUB_SHA:0:12}"
+          title='chore(branch-sync): sincronización main → dev'
+
+          if [[ -z "$GH_TOKEN" ]]; then
+            {
+              echo '## Sincronización pendiente'
+              echo 'Falta el secret DEV_SYNC_PAT. Hacerlo a mano con una sesión propia de gh:'
+              echo '```sh'
+              echo "gh api repos/$GH_REPO/git/refs -f ref=refs/heads/$branch -f sha=$GITHUB_SHA"
+              echo "gh pr create -R $GH_REPO --base dev --head $branch --title '$title' --body '$title'"
+              echo '```'
+            } | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi
 
-          git config --local --unset-all http.https://github.com/.extraheader || true
-          git remote set-url origin https://x-access-token:${DEV_SYNC_PAT}@github.com/${{ github.repository }}.git
-          git fetch origin main dev
-          git checkout dev
-
-          if git merge-base --is-ancestor HEAD origin/main; then
-            echo "Fast-forward disponible: se aplica el mismo commit de main en dev."
-            git merge --ff-only origin/main
-            git push origin dev
+          pending=$(gh api "repos/$GH_REPO/compare/dev...$GITHUB_SHA" --jq .ahead_by)
+          if ((pending == 0)); then
+            echo 'dev ya contiene main.' >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
 
-          echo "Fast-forward no disponible: se intenta merge de sincronización."
-          set +e
-          git merge --no-ff origin/main -m "chore(branch-sync): sincronización automática main → dev"
-          MERGE_EXIT_CODE=$?
-          set -e
-
-          if [ "$MERGE_EXIT_CODE" -eq 0 ]; then
-            echo "Merge de sincronización completado sin conflictos."
-            git push origin dev
-            exit 0
+          refs=$(gh api "repos/$GH_REPO/git/matching-refs/heads/$branch" --jq length)
+          if ((refs == 0)); then
+            gh api "repos/$GH_REPO/git/refs" -f "ref=refs/heads/$branch" -f "sha=$GITHUB_SHA" >/dev/null
           fi
 
-          echo "Conflictos detectados. Se aplica sincronización forzada (dev = main)."
-          git merge --abort || true
-          MAIN_SHA=$(git rev-parse origin/main)
-          git push --force-with-lease origin "$MAIN_SHA:dev"
-          echo "Sincronización forzada completada: dev ahora apunta a $MAIN_SHA"
+          url=$(gh pr list --base dev --head "$branch" --state open --json url --jq '.[0].url // empty')
+          if [[ -z "$url" ]]; then
+            url=$(gh pr create --base dev --head "$branch" --title "$title" \
+              --body "Sincroniza \`dev\` con \`main\` ($GITHUB_SHA). Integrar con merge commit.")
+          fi
+
+          echo "Pull request de sincronización: $url" | tee -a "$GITHUB_STEP_SUMMARY"
+          gh pr merge "$url" --auto --merge
+
+          # Estándar de integración: mantener la rama al día, esperar y fallar informando el PR.
+          for _ in $(seq 40); do
+            read -r state status < <(gh pr view "$url" --json state,mergeStateStatus \
+              --jq '"\(.state) \(.mergeStateStatus)"')
+            case "$state/$status" in
+              MERGED/*) exit 0 ;;
+              CLOSED/*) echo "El PR se cerró sin integrar: $url"; exit 1 ;;
+              */DIRTY) echo "El PR tiene conflictos: $url"; exit 1 ;;
+              */BEHIND) gh pr update-branch "$url" ;;
+            esac
+            sleep 30
+          done
+          echo "El PR no se integró a tiempo (checks o conversaciones pendientes): $url"
+          exit 1
